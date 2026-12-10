@@ -72,6 +72,8 @@ HELP = """📖 راهنما
 - افزودن گروه: اسم گروه (باید عضوش باشی؛ @یوزرنیم هم می‌شه)
 - حذف گروه: اسم گروه
 - متن تبلیغ: ...
+- عکس تبلیغ: عکس رو با کپشن «عکس تبلیغ» بفرست (یا روی عکس ریپلای کن و همین رو بنویس)
+- حذف عکس تبلیغ
 - فاصله تبلیغ: 10 (دقیقه، حداقل ۱۰)
 - تبلیغ روشن / تبلیغ خاموش
 - وضعیت تبلیغ (لیست گروه‌ها)
@@ -109,6 +111,7 @@ settings = {
         "text": "",
         "interval_min": 10,   # حداقل ۱۰ دقیقه
         "groups": [],         # هر مورد: {"id": ..., "title": ...}
+        "image": "",          # مسیر عکس تبلیغ (اختیاری)
     },
 }
 last_reply = {}     # حالت متن ثابت
@@ -217,6 +220,32 @@ def quick_mode(t):
     return None
 
 
+# ---------- ابزارهای کمکی تبلیغ‌گر ----------
+def norm(s):
+    s = (s or "").replace("ي", "ی").replace("ك", "ک").replace("\u200c", "").replace("ـ", "")
+    return "".join(ch for ch in s.lower() if ch.isalnum())
+
+
+def is_image(m):
+    return bool(m and (m.photo or (m.file and (m.file.mime_type or "").startswith("image/"))))
+
+
+async def send_ad(chat_id):
+    """تبلیغ رو می‌فرسته: عکس + متن (اگه عکس تنظیم شده)، وگرنه فقط متن."""
+    t = settings["tab"]
+    img = t.get("image")
+    if img and os.path.exists(img):
+        try:
+            if len(t["text"]) <= 1024:
+                return await client.send_file(chat_id, img, caption=t["text"])
+            await client.send_file(chat_id, img)   # متن بلند: عکس و متن جدا
+        except errors.RPCError as ex:
+            # گروه فرستادن عکس رو نمی‌ذاره؟ فقط متن بفرست
+            if "FORBIDDEN" not in (ex.__class__.__name__.upper() + str(ex).upper()):
+                raise
+    await client.send_message(chat_id, t["text"])
+
+
 # ---------- تبلیغ‌گر (تبچی) ----------
 def tab_status_text():
     t = settings["tab"]
@@ -225,7 +254,8 @@ def tab_status_text():
     return (
         f"تبلیغ‌گر: {state}\n"
         f"فاصله: هر {t['interval_min']} دقیقه\n"
-        f"گروه‌ها:\n{groups}\n\n"
+        f"گروه‌ها:\n{groups}\n"
+        f"عکس: {'دارد 🖼' if t.get('image') and os.path.exists(t['image']) else 'ندارد'}\n\n"
         f"متن تبلیغ:\n{t['text'] or '(تنظیم نشده)'}"
     )
 
@@ -279,12 +309,15 @@ async def tab_action(action, value=""):
             title = getattr(ent, "title", value)
         else:
             # بین گروه‌هایی که عضوشی
-            found = []
+            found, all_groups = [], []
             async for d in client.iter_dialogs():
-                if d.is_group and value.lower() in d.name.lower():
-                    found.append(d)
+                if d.is_group:
+                    all_groups.append(d.name)
+                    if norm(value) in norm(d.name):
+                        found.append(d)
             if not found:
-                return "بین گروه‌هات همچین گروهی پیدا نکردم (باید عضوش باشی)"
+                sample = "\n".join(f"  • {n}" for n in all_groups[:15])
+                return "پیدا نشد. گروه‌هایی که می‌بینم:\n" + (sample or "(هیچ گروهی نیست)")
             if len(found) > 1:
                 names = "\n".join(f"  • {d.name}" for d in found[:8])
                 return f"چند تا گروه پیدا شد، اسم دقیق‌تر بنویس:\n{names}"
@@ -297,7 +330,7 @@ async def tab_action(action, value=""):
 
     if action == "remove_group":
         before = len(t["groups"])
-        t["groups"] = [g for g in t["groups"] if value.lower() not in g["title"].lower()]
+        t["groups"] = [g for g in t["groups"] if norm(value) not in norm(g["title"])]
         save_settings()
         if len(t["groups"]) == before:
             return "همچین گروهی توی لیست نبود"
@@ -324,7 +357,7 @@ async def tab_loop():
                 if now - tab_last.get(g["id"], 0) < t["interval_min"] * 60:
                     continue
                 try:
-                    await client.send_message(g["id"], t["text"])
+                    await send_ad(g["id"])
                     tab_last[g["id"]] = now
                 except errors.FloodError as ex:
                     wait = getattr(ex, "seconds", 60)
@@ -454,6 +487,38 @@ async def process(e):
             f"فاصله‌ی جواب: {settings['cooldown_min']} دقیقه\n\n"
             f"متن ثابت:\n{settings['text']}\n\nشخصیت هوشمند:\n{settings['persona']}"
         )
+
+    # --- عکس تبلیغ ---
+    if t == "عکس تبلیغ":
+        m = e.message
+        if not is_image(m) and e.is_reply:
+            m = await e.get_reply_message()
+        if not is_image(m):
+            return await say("عکس رو با کپشن «عکس تبلیغ» بفرست، یا روی یه عکس ریپلای کن و همین رو بنویس")
+        old = settings["tab"].get("image")
+        if old and os.path.exists(old):
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+        os.makedirs(DATA_DIR, exist_ok=True)
+        path = await client.download_media(m, file=os.path.join(DATA_DIR, "ad_image"))
+        if not path:
+            return await say("نتونستم عکس رو ذخیره کنم")
+        settings["tab"]["image"] = path
+        save_settings()
+        return await say("عکس تبلیغ ذخیره شد 🖼\nاز این به بعد تبلیغ با عکس و متن فرستاده می‌شه")
+
+    if t == "حذف عکس تبلیغ":
+        old = settings["tab"].get("image")
+        if old and os.path.exists(old):
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+        settings["tab"]["image"] = ""
+        save_settings()
+        return await say("عکس تبلیغ حذف شد، از این به بعد فقط متن فرستاده می‌شه")
 
     # --- دستورهای ثابت تبلیغ‌گر ---
     if t in ("تبلیغ روشن", "تبچی روشن"):
